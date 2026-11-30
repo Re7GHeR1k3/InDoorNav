@@ -36,6 +36,7 @@ import {
     FolderOpen,
     FilePlus,
     X,
+    Ruler,
 } from 'lucide-react';
 
 import type {
@@ -106,6 +107,8 @@ const MapEditorInner: FC = () => {
     const [isSaving, setIsSaving] = useState(false);
 
     const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
+    const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
+    const [edgeLengthInput, setEdgeLengthInput] = useState<string>('');
     const [exportedJson, setExportedJson] = useState<IndoorMapJSON | null>(null);
 
     const [nodes, setNodes, onNodesChange] = useNodesState<AppNode>([]);
@@ -156,6 +159,8 @@ const MapEditorInner: FC = () => {
                 id: FLOORPLAN_NODE_ID,
                 type: 'floorplan',
                 position: { x: 450, y: 320 },
+                width: floorplanDimensions.width,
+                height: floorplanDimensions.height,
                 style: {
                     width: floorplanDimensions.width,
                     height: floorplanDimensions.height,
@@ -199,7 +204,7 @@ const MapEditorInner: FC = () => {
         );
     }, [markerSize, setNodes]);
 
-    // Автопересчет длины и азимута ребер
+    // Автопересчет длины и азимута всех ребер при движении маркеров или смене масштаба
     useEffect(() => {
         setEdges((eds) =>
             eds.map((edge) => {
@@ -261,10 +266,14 @@ const MapEditorInner: FC = () => {
         setFloorplanUrl('');
         setFloorplanStoragePath('');
         setFloorplanFile(null);
+        setPxPerMeter(40);
+        setNorthOffsetDeg(0);
         setNodes([]);
         setEdges([]);
         setNextArucoId(1);
         setSelectedNodeId(null);
+        setSelectedEdgeId(null);
+        setEdgeLengthInput('');
         setExportedJson(null);
     };
 
@@ -283,7 +292,7 @@ const MapEditorInner: FC = () => {
         }
     };
 
-    // Загрузить выбранную карту на холст для редактирования (с Signed URL из приватного бакета)
+    // Загрузить выбранную карту на холст (с точным восстановлением размеров подложки и масштаба)
     const handleSelectSavedMap = async (record: SavedMapRecord) => {
         const json = record.map_json;
         const storagePath = json.floorplan?.storage_path ?? '';
@@ -306,6 +315,25 @@ const MapEditorInner: FC = () => {
                 (newSize: number) => setMarkerSize(newSize),
                 signedUrl || undefined
             );
+
+        // Гарантированно применяем сохраненные координаты и размеры подложки плана этажа
+        const patchedNodes = json.floorplan
+            ? loadedNodes.map((n): AppNode =>
+                n.id === FLOORPLAN_NODE_ID && n.type === 'floorplan'
+                    ? {
+                        ...n,
+                        position: { x: json.floorplan!.x, y: json.floorplan!.y },
+                        width: json.floorplan!.width,
+                        height: json.floorplan!.height,
+                        style: {
+                            ...n.style,
+                            width: json.floorplan!.width,
+                            height: json.floorplan!.height,
+                        },
+                    }
+                    : n
+            )
+            : loadedNodes;
 
         setCurrentMapId(record.id);
         setBuildingName(json.building_info?.name ?? record.building_name);
@@ -332,10 +360,12 @@ const MapEditorInner: FC = () => {
             setFloorplanUrl('');
         }
 
-        setNodes(loadedNodes);
+        setNodes(patchedNodes);
         setEdges(loadedEdges);
         setNextArucoId(nextId);
         setSelectedNodeId(null);
+        setSelectedEdgeId(null);
+        setEdgeLengthInput('');
         setExportedJson(json);
         setActiveTool('select');
         setIsLoadModalOpen(false);
@@ -375,6 +405,7 @@ const MapEditorInner: FC = () => {
 
     const handlePaneClick = useCallback(
         (event: MouseEvent) => {
+            setSelectedEdgeId(null);
             if (activeTool === 'add_aruco') {
                 const position = screenToFlowPosition({
                     x: event.clientX,
@@ -453,6 +484,7 @@ const MapEditorInner: FC = () => {
             setNodes((nds) => nds.filter((n) => n.id !== id));
             setEdges((eds) => eds.filter((e) => e.source !== id && e.target !== id));
             setSelectedNodeId(null);
+            setSelectedEdgeId(null);
         },
         [setNodes, setEdges]
     );
@@ -461,6 +493,111 @@ const MapEditorInner: FC = () => {
         const found = nodes.find((n) => n.id === selectedNodeId);
         return found && found.type === 'aruco' ? found : null;
     }, [nodes, selectedNodeId]);
+
+    // Данные о выбранном ребре для калибровки масштаба
+    const selectedEdgeInfo = useMemo(() => {
+        if (!selectedEdgeId) return null;
+        const edge = edges.find((e) => e.id === selectedEdgeId);
+        if (!edge) return null;
+
+        const sourceNode = nodes.find((n) => n.id === edge.source);
+        const targetNode = nodes.find((n) => n.id === edge.target);
+        if (
+            !sourceNode ||
+            !targetNode ||
+            sourceNode.type !== 'aruco' ||
+            targetNode.type !== 'aruco'
+        ) {
+            return null;
+        }
+
+        const dx = targetNode.position.x - sourceNode.position.x;
+        const dy = targetNode.position.y - sourceNode.position.y;
+        const pixelDist = Math.hypot(dx, dy);
+
+        return {
+            edge,
+            sourceLabel: sourceNode.data.label || `Marker ${sourceNode.data.aruco_id}`,
+            targetLabel: targetNode.data.label || `Marker ${targetNode.data.aruco_id}`,
+            pixelDist,
+            currentMeters:
+                edge.data?.distanceMeters ??
+                calculateDistanceMeters(
+                    sourceNode.position,
+                    targetNode.position,
+                    pxPerMeter
+                ),
+        };
+    }, [selectedEdgeId, edges, nodes, pxPerMeter]);
+
+    // Текущие размеры плана этажа (в пикселях и в метрах по калибровке)
+    const currentFloorplanSize = useMemo(() => {
+        const bgNode = nodes.find((n) => n.id === FLOORPLAN_NODE_ID);
+        if (!bgNode) return null;
+
+        const w =
+            bgNode.measured?.width ??
+            bgNode.width ??
+            (typeof bgNode.style?.width === 'number'
+                ? bgNode.style.width
+                : floorplanDimensions.width);
+        const h =
+            bgNode.measured?.height ??
+            bgNode.height ??
+            (typeof bgNode.style?.height === 'number'
+                ? bgNode.style.height
+                : floorplanDimensions.height);
+
+        return {
+            widthPx: Math.round(w),
+            heightPx: Math.round(h),
+            widthMeters: Number((w / pxPerMeter).toFixed(2)),
+            heightMeters: Number((h / pxPerMeter).toFixed(2)),
+        };
+    }, [nodes, floorplanDimensions, pxPerMeter]);
+
+    // Применить реальную длину стены/коридора и пересчитать всю карту
+    const handleApplyEdgeLength = () => {
+        if (!selectedEdgeInfo) return;
+        const realMeters = Number(edgeLengthInput.replace(',', '.'));
+        if (!Number.isFinite(realMeters) || realMeters <= 0) {
+            alert('Enter a valid length in meters (greater than 0).');
+            return;
+        }
+        if (selectedEdgeInfo.pixelDist <= 0) {
+            alert('Markers are overlapping — move them apart first.');
+            return;
+        }
+
+        const newPxPerMeter = Number(
+            (selectedEdgeInfo.pixelDist / realMeters).toFixed(4)
+        );
+        setPxPerMeter(newPxPerMeter);
+
+        setEdges((eds) =>
+            eds.map((edge) => {
+                const src = nodes.find((n) => n.id === edge.source);
+                const tgt = nodes.find((n) => n.id === edge.target);
+                if (!src || !tgt) return edge;
+
+                return {
+                    ...edge,
+                    data: {
+                        distanceMeters: calculateDistanceMeters(
+                            src.position,
+                            tgt.position,
+                            newPxPerMeter
+                        ),
+                        azimuthDeg: calculateAzimuthDeg(
+                            src.position,
+                            tgt.position,
+                            northOffsetDeg
+                        ),
+                    },
+                };
+            })
+        );
+    };
 
     const handleSaveMap = async () => {
         try {
@@ -476,27 +613,57 @@ const MapEditorInner: FC = () => {
                 setFloorplanFile(null);
             }
 
-            // Собираем актуальные координаты и размеры подложки с холста
+            // Берем РЕАЛЬНЫЕ текущие координаты и размеры подложки с холста
             const bgNode = nodes.find((n) => n.id === FLOORPLAN_NODE_ID);
             let floorplanMeta: FloorplanMeta | undefined;
             if (bgNode && currentStoragePath) {
                 const w =
-                    typeof bgNode.style?.width === 'number'
+                    bgNode.measured?.width ??
+                    bgNode.width ??
+                    (typeof bgNode.style?.width === 'number'
                         ? bgNode.style.width
-                        : bgNode.measured?.width ?? floorplanDimensions.width;
+                        : floorplanDimensions.width);
                 const h =
-                    typeof bgNode.style?.height === 'number'
+                    bgNode.measured?.height ??
+                    bgNode.height ??
+                    (typeof bgNode.style?.height === 'number'
                         ? bgNode.style.height
-                        : bgNode.measured?.height ?? floorplanDimensions.height;
+                        : floorplanDimensions.height);
+
+                const roundedW = Math.round(w);
+                const roundedH = Math.round(h);
+                setFloorplanDimensions({ width: roundedW, height: roundedH });
 
                 floorplanMeta = {
                     storage_path: currentStoragePath,
                     x: Math.round(bgNode.position.x),
                     y: Math.round(bgNode.position.y),
-                    width: Math.round(w),
-                    height: Math.round(h),
+                    width: roundedW,
+                    height: roundedH,
                 };
             }
+
+            // Пересчитываем актуальные дистанции в метрах прямо перед сериализацией
+            const syncedEdges: AppEdge[] = edges.map((edge) => {
+                const src = nodes.find((n) => n.id === edge.source);
+                const tgt = nodes.find((n) => n.id === edge.target);
+                if (!src || !tgt) return edge;
+                return {
+                    ...edge,
+                    data: {
+                        distanceMeters: calculateDistanceMeters(
+                            src.position,
+                            tgt.position,
+                            pxPerMeter
+                        ),
+                        azimuthDeg: calculateAzimuthDeg(
+                            src.position,
+                            tgt.position,
+                            northOffsetDeg
+                        ),
+                    },
+                };
+            });
 
             const baseJson = serializeGraphToJSON({
                 buildingName: buildingName || 'Unnamed Building',
@@ -505,7 +672,7 @@ const MapEditorInner: FC = () => {
                 pxPerMeter,
                 northOffsetDeg,
                 nodes,
-                edges,
+                edges: syncedEdges,
             });
 
             const finalJson: IndoorMapJSON = {
@@ -751,6 +918,7 @@ const MapEditorInner: FC = () => {
                         onPaneClick={handlePaneClick}
                         onNodeClick={(_, node) => {
                             if (node.type !== 'aruco') return;
+                            setSelectedEdgeId(null);
                             if (activeTool === 'delete') {
                                 handleDeleteNode(node.id);
                             } else {
@@ -760,7 +928,21 @@ const MapEditorInner: FC = () => {
                         onEdgeClick={(_, edge) => {
                             if (activeTool === 'delete') {
                                 setEdges((eds) => eds.filter((e) => e.id !== edge.id));
+                                if (selectedEdgeId === edge.id) {
+                                    setSelectedEdgeId(null);
+                                    setEdgeLengthInput('');
+                                }
+                                return;
                             }
+                            setSelectedNodeId(null);
+                            setSelectedEdgeId(edge.id);
+                            const currentMeters = edge.data?.distanceMeters;
+                            setEdgeLengthInput(
+                                typeof currentMeters === 'number' &&
+                                Number.isFinite(currentMeters)
+                                    ? String(Number(currentMeters.toFixed(2)))
+                                    : ''
+                            );
                         }}
                         style={{ backgroundColor: '#ffffff' }}
                     >
@@ -794,6 +976,82 @@ const MapEditorInner: FC = () => {
                     }}
                     className="space-y-3"
                 >
+                    {/* Блок калибровки масштаба — появляется только при клике на соединение */}
+                    {selectedEdgeInfo && (
+                        <div className="bg-white border border-slate-200 rounded-xl p-3 space-y-2.5 shadow-sm">
+                            <div className="flex items-center justify-between">
+                                <span className="flex items-center gap-1.5 text-xs font-bold text-slate-800">
+                                    <Ruler className="w-3.5 h-3.5 text-blue-600" />
+                                    Scale Calibration
+                                </span>
+                                <div className="flex items-center gap-2">
+                                    <span className="text-[11px] font-mono text-slate-500">
+                                        {pxPerMeter.toFixed(1)} px/m
+                                    </span>
+                                    <button
+                                        type="button"
+                                        onClick={() => {
+                                            setSelectedEdgeId(null);
+                                            setEdgeLengthInput('');
+                                        }}
+                                        className="text-slate-400 hover:text-slate-700"
+                                        title="Close"
+                                    >
+                                        <X className="w-3.5 h-3.5" />
+                                    </button>
+                                </div>
+                            </div>
+
+                            {currentFloorplanSize && (
+                                <div className="text-[11px] text-slate-600 bg-slate-50 border border-slate-200 rounded px-2 py-1.5 flex items-center justify-between">
+                                    <span>Floorplan:</span>
+                                    <span className="font-mono font-medium text-slate-800">
+                                        {currentFloorplanSize.widthMeters} × {currentFloorplanSize.heightMeters} m
+                                        <span className="text-slate-400 ml-1">
+                                            ({currentFloorplanSize.widthPx}×{currentFloorplanSize.heightPx}px)
+                                        </span>
+                                    </span>
+                                </div>
+                            )}
+
+                            <div className="space-y-2 pt-1 border-t border-slate-100">
+                                <div className="text-[11px] text-slate-600">
+                                    Selected wall:{' '}
+                                    <span className="font-semibold text-slate-800">
+                                        {selectedEdgeInfo.sourceLabel} ↔ {selectedEdgeInfo.targetLabel}
+                                    </span>
+                                </div>
+                                <div className="flex items-center gap-1.5">
+                                    <input
+                                        type="number"
+                                        step="0.1"
+                                        min="0.1"
+                                        value={edgeLengthInput}
+                                        onChange={(e) => setEdgeLengthInput(e.target.value)}
+                                        onKeyDown={(e) => {
+                                            if (e.key === 'Enter') {
+                                                handleApplyEdgeLength();
+                                            }
+                                        }}
+                                        placeholder="Length in meters"
+                                        className="flex-1 bg-white border border-slate-300 rounded px-2 py-1 text-xs font-mono text-slate-800"
+                                    />
+                                    <span className="text-xs text-slate-500">m</span>
+                                    <button
+                                        type="button"
+                                        onClick={handleApplyEdgeLength}
+                                        className="bg-blue-600 hover:bg-blue-700 text-white text-xs font-medium px-2.5 py-1 rounded transition"
+                                    >
+                                        Apply
+                                    </button>
+                                </div>
+                                <p className="text-[10px] text-slate-400">
+                                    Recalculates distances for all corridors automatically.
+                                </p>
+                            </div>
+                        </div>
+                    )}
+
                     <NodeSidebar
                         selectedNode={selectedNode}
                         onUpdateNode={handleUpdateNode}
