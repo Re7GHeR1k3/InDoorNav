@@ -36,6 +36,14 @@ export interface GpsAnchor {
     geofence_radius_meters: number;
 }
 
+export interface FloorplanMeta {
+    storage_path: string;
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+}
+
 export interface IndoorMapJSON {
     schema_version: string;
     building_info: {
@@ -47,5 +55,17 @@ export interface IndoorMapJSON {
         px_per_meter: number;
         north_offset_deg: number;
     };
+    floorplan?: FloorplanMeta;
     nodes: Record<string, SerializedNode>;
+}
+
+export interface SavedMapRecord {
+    id: string;
+    building_name: string;
+    floor_level: number;
+    latitude: number;
+    longitude: number;
+    geofence_radius_meters: number;
+    map_json: IndoorMapJSON;
+    created_at?: string;
 }
