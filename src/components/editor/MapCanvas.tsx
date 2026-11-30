@@ -316,7 +316,7 @@ const MapEditorInner: FC = () => {
                 signedUrl || undefined
             );
 
-        // Гарантированно применяем сохраненные координаты и размеры подложки плана этажа
+        // Применяем сохраненные координаты и размеры подложки плана этажа
         const patchedNodes = json.floorplan
             ? loadedNodes.map((n): AppNode =>
                 n.id === FLOORPLAN_NODE_ID && n.type === 'floorplan'
@@ -412,6 +412,17 @@ const MapEditorInner: FC = () => {
                     y: event.clientY,
                 });
 
+                // Подбираем первый свободный aruco_id, чтобы избежать коллизий с ручным вводом
+                const usedIds = new Set(
+                    nodes
+                        .filter((n) => n.type === 'aruco')
+                        .map((n) => n.data.aruco_id)
+                );
+                let freeId = nextArucoId;
+                while (usedIds.has(freeId)) {
+                    freeId += 1;
+                }
+
                 const newId = `node_${Date.now()}`;
                 const newNode: AppNode = {
                     id: newId,
@@ -421,20 +432,20 @@ const MapEditorInner: FC = () => {
                     height: markerSize,
                     style: { width: markerSize, height: markerSize },
                     data: {
-                        aruco_id: nextArucoId,
-                        label: `Marker ${nextArucoId}`,
+                        aruco_id: freeId,
+                        label: `Marker ${freeId}`,
                         onResizeMarker: (newSize: number) => setMarkerSize(newSize),
                     },
                 };
 
                 setNodes((nds) => [...nds, newNode]);
-                setNextArucoId((prev) => prev + 1);
+                setNextArucoId(freeId + 1);
                 setSelectedNodeId(newId);
             } else {
                 setSelectedNodeId(null);
             }
         },
-        [activeTool, nextArucoId, markerSize, screenToFlowPosition, setNodes]
+        [activeTool, nextArucoId, markerSize, nodes, screenToFlowPosition, setNodes]
     );
 
     const onConnect = useCallback(
@@ -466,14 +477,40 @@ const MapEditorInner: FC = () => {
         [nodes, pxPerMeter, northOffsetDeg, setEdges]
     );
 
+    // Обновление свойств маркера с защитой от дубликатов aruco_id
     const handleUpdateNode = (
         id: string,
         updatedData: { aruco_id?: number; label?: string }
     ) => {
+        let nextData = updatedData;
+
+        if (updatedData.aruco_id !== undefined) {
+            const parsedId = Math.floor(updatedData.aruco_id);
+            if (!Number.isFinite(parsedId) || parsedId < 0) {
+                alert('ArUco ID must be a non-negative integer.');
+                return;
+            }
+
+            const isDuplicate = nodes.some(
+                (n) =>
+                    n.type === 'aruco' &&
+                    n.id !== id &&
+                    n.data.aruco_id === parsedId
+            );
+            if (isDuplicate) {
+                alert(
+                    `ArUco ID ${parsedId} is already used by another marker on this floor.`
+                );
+                return;
+            }
+
+            nextData = { ...updatedData, aruco_id: parsedId };
+        }
+
         setNodes((nds) =>
             nds.map((node): AppNode =>
                 node.id === id && node.type === 'aruco'
-                    ? { ...node, data: { ...node.data, ...updatedData } }
+                    ? { ...node, data: { ...node.data, ...nextData } }
                     : node
             )
         );
@@ -600,10 +637,19 @@ const MapEditorInner: FC = () => {
     };
 
     const handleSaveMap = async () => {
+        // Финальная проверка уникальности aruco_id перед сериализацией и сохранением
+        const arucoIds = nodes
+            .filter((n) => n.type === 'aruco')
+            .map((n) => n.data.aruco_id);
+        if (new Set(arucoIds).size !== arucoIds.length) {
+            alert('Cannot save map: duplicate ArUco IDs detected on this floor.');
+            return;
+        }
+
         try {
             setIsSaving(true);
 
-            // Если выбрана новая картинка с диска — загружаем в приватный бакет
+            // Если выбрана новая картинка с диска — загружаем в приватный бакет (maps/<uid>/...)
             let currentStoragePath = floorplanStoragePath;
             if (floorplanFile) {
                 const uploaded = await uploadFloorplanImage(floorplanFile);
@@ -613,7 +659,7 @@ const MapEditorInner: FC = () => {
                 setFloorplanFile(null);
             }
 
-            // Берем РЕАЛЬНЫЕ текущие координаты и размеры подложки с холста
+            // Берем фактические текущие координаты и размеры подложки с холста
             const bgNode = nodes.find((n) => n.id === FLOORPLAN_NODE_ID);
             let floorplanMeta: FloorplanMeta | undefined;
             if (bgNode && currentStoragePath) {
@@ -643,7 +689,7 @@ const MapEditorInner: FC = () => {
                 };
             }
 
-            // Пересчитываем актуальные дистанции в метрах прямо перед сериализацией
+            // Синхронизируем дистанции в метрах прямо перед сериализацией
             const syncedEdges: AppEdge[] = edges.map((edge) => {
                 const src = nodes.find((n) => n.id === edge.source);
                 const tgt = nodes.find((n) => n.id === edge.target);
@@ -976,7 +1022,7 @@ const MapEditorInner: FC = () => {
                     }}
                     className="space-y-3"
                 >
-                    {/* Блок калибровки масштаба — появляется только при клике на соединение */}
+                    {/* Контекстный блок калибровки масштаба — появляется при клике на ребро */}
                     {selectedEdgeInfo && (
                         <div className="bg-white border border-slate-200 rounded-xl p-3 space-y-2.5 shadow-sm">
                             <div className="flex items-center justify-between">

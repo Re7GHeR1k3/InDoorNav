@@ -1,26 +1,84 @@
 import { createClient } from '@supabase/supabase-js';
 import type { IndoorMapJSON, SavedMapRecord } from '../types/navigation';
 
-const supabaseUrl = import.meta.env.VITE_SUPABASE_URL as string;
-const supabaseAnonKey = import.meta.env.VITE_SUPABASE_ANON_KEY as string;
+const supabaseUrl = import.meta.env.VITE_SUPABASE_URL;
+const supabaseAnonKey = import.meta.env.VITE_SUPABASE_ANON_KEY;
 
 if (!supabaseUrl || !supabaseAnonKey) {
-    console.warn('Supabase URL or Anon Key is missing. Check your .env file.');
+    throw new Error('Missing VITE_SUPABASE_URL or VITE_SUPABASE_ANON_KEY in .env');
 }
 
-export const supabase = createClient(supabaseUrl || '', supabaseAnonKey || '');
+export const supabase = createClient(supabaseUrl, supabaseAnonKey);
 
-const MAPS_TABLE = 'indoor_maps';
 const FLOORPLANS_BUCKET = 'floorplans';
-const SIGNED_URL_TTL_SECONDS = 3600; // 1 час
+const SIGNED_URL_TTL_SECONDS = 60 * 60; // 1 час
 
-export async function getFloorplanSignedUrl(
-    storagePath: string,
-    expiresInSeconds: number = SIGNED_URL_TTL_SECONDS
-): Promise<string> {
+const MIME_TO_EXT: Record<string, string> = {
+    'image/png': 'png',
+    'image/jpeg': 'jpg',
+    'image/webp': 'webp',
+};
+
+interface SaveMapRpcResult {
+    id: string;
+    old_storage_path: string | null;
+}
+
+export async function deleteFloorplanImage(storagePath: string): Promise<void> {
+    if (!storagePath.startsWith('maps/')) return;
+
+    const { error } = await supabase.storage
+        .from(FLOORPLANS_BUCKET)
+        .remove([storagePath]);
+
+    if (error) {
+        console.warn('Floorplan file was not removed from Storage:', error.message);
+    }
+}
+
+export async function uploadFloorplanImage(
+    file: File
+): Promise<{ storagePath: string; signedUrl: string }> {
+    const ext = MIME_TO_EXT[file.type];
+    if (!ext) {
+        throw new Error('Only PNG, JPEG, or WEBP images are allowed.');
+    }
+
+    if (file.size > 10 * 1024 * 1024) {
+        throw new Error('File is too large. Maximum size is 10 MB.');
+    }
+
+    const {
+        data: { user },
+        error: authError,
+    } = await supabase.auth.getUser();
+
+    if (authError || !user) {
+        throw new Error('Access denied: user is not authenticated.');
+    }
+
+    const randomPart = Math.random().toString(36).slice(2, 10);
+    const storagePath = `maps/${user.id}/${Date.now()}_${randomPart}.${ext}`;
+
+    const { error: uploadError } = await supabase.storage
+        .from(FLOORPLANS_BUCKET)
+        .upload(storagePath, file, {
+            contentType: file.type,
+            upsert: false,
+        });
+
+    if (uploadError) {
+        throw new Error(`Failed to upload floorplan: ${uploadError.message}`);
+    }
+
+    const signedUrl = await getFloorplanSignedUrl(storagePath);
+    return { storagePath, signedUrl };
+}
+
+export async function getFloorplanSignedUrl(storagePath: string): Promise<string> {
     const { data, error } = await supabase.storage
         .from(FLOORPLANS_BUCKET)
-        .createSignedUrl(storagePath, expiresInSeconds);
+        .createSignedUrl(storagePath, SIGNED_URL_TTL_SECONDS);
 
     if (error || !data?.signedUrl) {
         throw new Error(error?.message || 'Failed to generate signed URL');
@@ -29,27 +87,49 @@ export async function getFloorplanSignedUrl(
     return data.signedUrl;
 }
 
-export async function uploadFloorplanImage(
-    file: File
-): Promise<{ storagePath: string; signedUrl: string }> {
-    const fileExt = file.name.split('.').pop() || 'png';
-    const storagePath = `maps/${Date.now()}_${Math.random().toString(36).slice(2)}.${fileExt}`;
+export async function saveIndoorMapToSupabase(
+    buildingName: string,
+    floorLevel: number,
+    latitude: number,
+    longitude: number,
+    geofenceRadiusMeters: number,
+    mapJson: IndoorMapJSON,
+    mapId: string | null = null
+): Promise<string> {
+    const { data, error } = await supabase.rpc('save_map_rpc', {
+        p_building_name: buildingName,
+        p_floor_level: floorLevel,
+        p_latitude: latitude,
+        p_longitude: longitude,
+        p_geofence_radius_meters: geofenceRadiusMeters,
+        p_graph_data: mapJson,
+        p_map_id: mapId,
+    });
 
-    const { error: uploadError } = await supabase.storage
-        .from(FLOORPLANS_BUCKET)
-        .upload(storagePath, file, { upsert: false });
-
-    if (uploadError) {
-        throw new Error(`Floorplan upload failed: ${uploadError.message}`);
+    if (error) {
+        throw new Error(error.message);
     }
 
-    const signedUrl = await getFloorplanSignedUrl(storagePath);
-    return { storagePath, signedUrl };
+    const result = data as SaveMapRpcResult | null;
+    if (!result?.id) {
+        throw new Error('Server did not return saved map ID.');
+    }
+
+    // Если при Update Map загрузили новый план этажа — удаляем старый файл из Storage
+    const newStoragePath = mapJson.floorplan?.storage_path ?? null;
+    if (
+        result.old_storage_path &&
+        result.old_storage_path !== newStoragePath
+    ) {
+        await deleteFloorplanImage(result.old_storage_path);
+    }
+
+    return result.id;
 }
 
 export async function fetchSavedMaps(): Promise<SavedMapRecord[]> {
     const { data, error } = await supabase
-        .from(MAPS_TABLE)
+        .from('indoor_maps')
         .select(
             'id, building_name, floor_level, latitude, longitude, geofence_radius_meters, graph_data, updated_at'
         )
@@ -60,41 +140,15 @@ export async function fetchSavedMaps(): Promise<SavedMapRecord[]> {
     }
 
     return (data ?? []).map((row) => ({
-        id: String(row.id),
-        building_name: row.building_name,
-        floor_level: row.floor_level,
-        latitude: row.latitude,
-        longitude: row.longitude,
-        geofence_radius_meters: row.geofence_radius_meters,
+        id: row.id as string,
+        building_name: row.building_name as string,
+        floor_level: row.floor_level as number,
+        latitude: row.latitude as number,
+        longitude: row.longitude as number,
+        geofence_radius_meters: Number(row.geofence_radius_meters),
         map_json: row.graph_data as IndoorMapJSON,
-        created_at: row.updated_at,
+        updated_at: row.updated_at as string,
     }));
-}
-
-export async function saveIndoorMapToSupabase(
-    buildingName: string,
-    floorLevel: number,
-    latitude: number,
-    longitude: number,
-    geofenceRadiusMeters: number,
-    graphData: IndoorMapJSON,
-    existingMapId?: string | null
-): Promise<string> {
-    const { data, error } = await supabase.rpc('save_map_rpc', {
-        p_building_name: buildingName,
-        p_floor_level: floorLevel,
-        p_lat: latitude,
-        p_lng: longitude,
-        p_radius: geofenceRadiusMeters,
-        p_graph: graphData,
-        p_map_id: existingMapId ?? null,
-    });
-
-    if (error) {
-        throw new Error(error.message);
-    }
-
-    return String(data);
 }
 
 export async function deleteMapFromSupabase(mapId: string): Promise<void> {
@@ -106,14 +160,7 @@ export async function deleteMapFromSupabase(mapId: string): Promise<void> {
         throw new Error(`Failed to delete map: ${error.message}`);
     }
 
-    // Подчищаем картинку плана этажа из Storage, чтобы не копился мусор
     if (typeof storagePath === 'string' && storagePath.startsWith('maps/')) {
-        const { error: storageError } = await supabase.storage
-            .from(FLOORPLANS_BUCKET)
-            .remove([storagePath]);
-
-        if (storageError) {
-            console.warn('Map deleted, but floorplan file was not removed:', storageError.message);
-        }
+        await deleteFloorplanImage(storagePath);
     }
 }
