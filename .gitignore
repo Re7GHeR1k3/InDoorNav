@@ -23,4 +23,5 @@ dist-ssr
 *.sln
 *.sw?
 .env
-README.md
+.env.*
+!.env.example
