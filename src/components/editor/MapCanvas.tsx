@@ -67,6 +67,7 @@ import {
 import {
     serializeGraphToJSON,
     deserializeGraphFromJSON,
+    validateIndoorMapJSON,
     FLOORPLAN_NODE_ID,
 } from '../../utils/graphSerializer';
 
@@ -128,6 +129,15 @@ const MapEditorInner: FC = () => {
         }),
         []
     );
+
+    // Освобождение blob URL при смене подложки
+    useEffect(() => {
+        return () => {
+            if (floorplanUrl.startsWith('blob:')) {
+                URL.revokeObjectURL(floorplanUrl);
+            }
+        };
+    }, [floorplanUrl]);
 
     // Синхронизация подложки плана этажа
     useEffect(() => {
@@ -204,12 +214,18 @@ const MapEditorInner: FC = () => {
         );
     }, [markerSize, setNodes]);
 
-    // Автопересчет длины и азимута всех ребер при движении маркеров или смене масштаба
+    // Оптимизированный пересчет длины и азимута ребер O(N + E) для NF-03 (>= 30 FPS на 100 маркерах)
     useEffect(() => {
-        setEdges((eds) =>
-            eds.map((edge) => {
-                const sourceNode = nodes.find((n) => n.id === edge.source);
-                const targetNode = nodes.find((n) => n.id === edge.target);
+        const nodeMap = new Map<string, AppNode>();
+        for (const n of nodes) {
+            nodeMap.set(n.id, n);
+        }
+
+        setEdges((eds) => {
+            let changed = false;
+            const nextEdges = eds.map((edge) => {
+                const sourceNode = nodeMap.get(edge.source);
+                const targetNode = nodeMap.get(edge.target);
                 if (!sourceNode || !targetNode) return edge;
 
                 const distanceMeters = calculateDistanceMeters(
@@ -223,13 +239,24 @@ const MapEditorInner: FC = () => {
                     northOffsetDeg
                 );
 
+                if (
+                    edge.data?.distanceMeters === distanceMeters &&
+                    edge.data?.azimuthDeg === azimuthDeg
+                ) {
+                    return edge;
+                }
+
+                changed = true;
                 return { ...edge, data: { distanceMeters, azimuthDeg } };
-            })
-        );
+            });
+
+            return changed ? nextEdges : eds;
+        });
     }, [nodes, pxPerMeter, northOffsetDeg, setEdges]);
 
     const handleFloorplanUpload = (e: ChangeEvent<HTMLInputElement>) => {
         const file = e.target.files?.[0];
+        e.target.value = '';
         if (!file) return;
 
         const allowedTypes = ['image/png', 'image/jpeg', 'image/webp'];
@@ -256,6 +283,10 @@ const MapEditorInner: FC = () => {
             setNodes((nds) => nds.filter((n) => n.id !== FLOORPLAN_NODE_ID));
             setFloorplanUrl(objectUrl);
         };
+        img.onerror = () => {
+            URL.revokeObjectURL(objectUrl);
+            alert('Failed to read the selected image file. The file may be corrupted.');
+        };
         img.src = objectUrl;
     };
 
@@ -277,7 +308,6 @@ const MapEditorInner: FC = () => {
         setExportedJson(null);
     };
 
-    // Открыть модалку со списком карт из Supabase
     const handleOpenLoadModal = async () => {
         setIsLoadModalOpen(true);
         setIsLoadingMaps(true);
@@ -292,86 +322,90 @@ const MapEditorInner: FC = () => {
         }
     };
 
-    // Загрузить выбранную карту на холст (с точным восстановлением размеров подложки и масштаба)
+    // Загрузка сохраненной карты с валидацией JSON (FR-WEB-15, I-03)
     const handleSelectSavedMap = async (record: SavedMapRecord) => {
-        const json = record.map_json;
-        const storagePath = json.floorplan?.storage_path ?? '';
-        let signedUrl = '';
-
-        if (storagePath) {
-            try {
-                signedUrl = await getFloorplanSignedUrl(storagePath);
-            } catch (err: unknown) {
-                const message =
-                    err instanceof Error ? err.message : 'Failed to load floorplan';
-                alert(`Warning: could not load floorplan image (${message})`);
+        try {
+            const validation = validateIndoorMapJSON(record.map_json);
+            if (!validation.valid) {
+                alert(`Cannot load map: corrupted JSON data (${validation.error})`);
+                return;
             }
-        }
 
-        const { nodes: loadedNodes, edges: loadedEdges, nextArucoId: nextId } =
-            deserializeGraphFromJSON(
-                json,
-                markerSize,
-                (newSize: number) => setMarkerSize(newSize),
-                signedUrl || undefined
-            );
+            const json = validation.json;
+            const storagePath = json.floorplan?.storage_path ?? '';
+            let signedUrl = '';
 
-        // Применяем сохраненные координаты и размеры подложки плана этажа
-        const patchedNodes = json.floorplan
-            ? loadedNodes.map((n): AppNode =>
-                n.id === FLOORPLAN_NODE_ID && n.type === 'floorplan'
-                    ? {
-                        ...n,
-                        position: { x: json.floorplan!.x, y: json.floorplan!.y },
-                        width: json.floorplan!.width,
-                        height: json.floorplan!.height,
-                        style: {
-                            ...n.style,
+            if (storagePath) {
+                try {
+                    signedUrl = await getFloorplanSignedUrl(storagePath);
+                } catch (err: unknown) {
+                    const message =
+                        err instanceof Error ? err.message : 'Failed to load floorplan';
+                    alert(`Warning: could not load floorplan image (${message})`);
+                }
+            }
+
+            const { nodes: loadedNodes, edges: loadedEdges, nextArucoId: nextId } =
+                deserializeGraphFromJSON(
+                    json,
+                    markerSize,
+                    (newSize: number) => setMarkerSize(newSize),
+                    signedUrl || undefined
+                );
+
+            const patchedNodes = json.floorplan
+                ? loadedNodes.map((n): AppNode =>
+                    n.id === FLOORPLAN_NODE_ID && n.type === 'floorplan'
+                        ? {
+                            ...n,
+                            position: { x: json.floorplan!.x, y: json.floorplan!.y },
                             width: json.floorplan!.width,
                             height: json.floorplan!.height,
-                        },
-                    }
-                    : n
-            )
-            : loadedNodes;
+                            style: {
+                                ...n.style,
+                                width: json.floorplan!.width,
+                                height: json.floorplan!.height,
+                            },
+                        }
+                        : n
+                )
+                : loadedNodes;
 
-        setCurrentMapId(record.id);
-        setBuildingName(json.building_info?.name ?? record.building_name);
-        setFloorLevel(json.building_info?.floor_level ?? record.floor_level);
-        setGpsAnchor(
-            json.building_info?.gps_anchor ?? {
-                latitude: record.latitude,
-                longitude: record.longitude,
-                geofence_radius_meters: record.geofence_radius_meters,
+            setCurrentMapId(record.id);
+            setBuildingName(json.building_info.name || record.building_name);
+            setFloorLevel(json.building_info.floor_level);
+            setGpsAnchor(json.building_info.gps_anchor);
+            setPxPerMeter(json.calibration.px_per_meter);
+            setNorthOffsetDeg(json.calibration.north_offset_deg);
+
+            setFloorplanFile(null);
+            setFloorplanStoragePath(storagePath);
+            if (json.floorplan && signedUrl) {
+                setFloorplanDimensions({
+                    width: json.floorplan.width,
+                    height: json.floorplan.height,
+                });
+                setFloorplanUrl(signedUrl);
+            } else {
+                setFloorplanUrl('');
             }
-        );
-        setPxPerMeter(json.calibration?.px_per_meter ?? 40);
-        setNorthOffsetDeg(json.calibration?.north_offset_deg ?? 0);
 
-        setFloorplanFile(null);
-        setFloorplanStoragePath(storagePath);
-        if (json.floorplan && signedUrl) {
-            setFloorplanDimensions({
-                width: json.floorplan.width,
-                height: json.floorplan.height,
-            });
-            setFloorplanUrl(signedUrl);
-        } else {
-            setFloorplanUrl('');
+            setNodes(patchedNodes);
+            setEdges(loadedEdges);
+            setNextArucoId(nextId);
+            setSelectedNodeId(null);
+            setSelectedEdgeId(null);
+            setEdgeLengthInput('');
+            setExportedJson(json);
+            setActiveTool('select');
+            setIsLoadModalOpen(false);
+        } catch (err: unknown) {
+            const message =
+                err instanceof Error ? err.message : 'Unexpected error while loading map';
+            alert(`Failed to load map: ${message}`);
         }
-
-        setNodes(patchedNodes);
-        setEdges(loadedEdges);
-        setNextArucoId(nextId);
-        setSelectedNodeId(null);
-        setSelectedEdgeId(null);
-        setEdgeLengthInput('');
-        setExportedJson(json);
-        setActiveTool('select');
-        setIsLoadModalOpen(false);
     };
 
-    // Удалить карту из Supabase (через защищенный delete_map_rpc + очистка Storage)
     const handleDeleteSavedMap = async (mapId: string, mapTitle: string) => {
         const confirmed = window.confirm(
             `Delete "${mapTitle}"? This action cannot be undone.`
@@ -395,7 +429,6 @@ const MapEditorInner: FC = () => {
         }
     };
 
-    // Сбросить редактор для создания новой карты
     const handleNewMap = () => {
         if (nodes.length > 0 && !confirm('Clear canvas and start a new map?')) {
             return;
@@ -412,7 +445,6 @@ const MapEditorInner: FC = () => {
                     y: event.clientY,
                 });
 
-                // Подбираем первый свободный aruco_id, чтобы избежать коллизий с ручным вводом
                 const usedIds = new Set(
                     nodes
                         .filter((n) => n.type === 'aruco')
@@ -448,10 +480,14 @@ const MapEditorInner: FC = () => {
         [activeTool, nextArucoId, markerSize, nodes, screenToFlowPosition, setNodes]
     );
 
+    // Соединение маркеров с блокировкой дубликатов и самосоединений (FR-WEB-12)
     const onConnect = useCallback(
         (connection: Connection) => {
-            const sourceNode = nodes.find((n) => n.id === connection.source);
-            const targetNode = nodes.find((n) => n.id === connection.target);
+            const { source, target } = connection;
+            if (!source || !target || source === target) return;
+
+            const sourceNode = nodes.find((n) => n.id === source);
+            const targetNode = nodes.find((n) => n.id === target);
             if (!sourceNode || !targetNode) return;
 
             const distanceMeters = calculateDistanceMeters(
@@ -465,19 +501,29 @@ const MapEditorInner: FC = () => {
                 northOffsetDeg
             );
 
-            const newEdge: AppEdge = {
-                ...connection,
-                id: `edge_${connection.source}_${connection.target}_${Date.now()}`,
-                type: 'corridor',
-                data: { distanceMeters, azimuthDeg },
-            };
+            setEdges((eds) => {
+                const isDuplicate = eds.some(
+                    (e) =>
+                        (e.source === source && e.target === target) ||
+                        (e.source === target && e.target === source)
+                );
+                if (isDuplicate) {
+                    return eds;
+                }
 
-            setEdges((eds) => addEdge(newEdge, eds));
+                const newEdge: AppEdge = {
+                    ...connection,
+                    id: `edge_${source}_${target}_${Date.now()}`,
+                    type: 'corridor',
+                    data: { distanceMeters, azimuthDeg },
+                };
+
+                return addEdge(newEdge, eds);
+            });
         },
         [nodes, pxPerMeter, northOffsetDeg, setEdges]
     );
 
-    // Обновление свойств маркера с защитой от дубликатов aruco_id
     const handleUpdateNode = (
         id: string,
         updatedData: { aruco_id?: number; label?: string }
@@ -531,7 +577,6 @@ const MapEditorInner: FC = () => {
         return found && found.type === 'aruco' ? found : null;
     }, [nodes, selectedNodeId]);
 
-    // Данные о выбранном ребре для калибровки масштаба
     const selectedEdgeInfo = useMemo(() => {
         if (!selectedEdgeId) return null;
         const edge = edges.find((e) => e.id === selectedEdgeId);
@@ -567,7 +612,6 @@ const MapEditorInner: FC = () => {
         };
     }, [selectedEdgeId, edges, nodes, pxPerMeter]);
 
-    // Текущие размеры плана этажа (в пикселях и в метрах по калибровке)
     const currentFloorplanSize = useMemo(() => {
         const bgNode = nodes.find((n) => n.id === FLOORPLAN_NODE_ID);
         if (!bgNode) return null;
@@ -593,7 +637,6 @@ const MapEditorInner: FC = () => {
         };
     }, [nodes, floorplanDimensions, pxPerMeter]);
 
-    // Применить реальную длину стены/коридора и пересчитать всю карту
     const handleApplyEdgeLength = () => {
         if (!selectedEdgeInfo) return;
         const realMeters = Number(edgeLengthInput.replace(',', '.'));
@@ -637,10 +680,47 @@ const MapEditorInner: FC = () => {
     };
 
     const handleSaveMap = async () => {
-        // Финальная проверка уникальности aruco_id перед сериализацией и сохранением
-        const arucoIds = nodes
-            .filter((n) => n.type === 'aruco')
-            .map((n) => n.data.aruco_id);
+        // Предварительная валидация метаданных, GPS и графа ДО загрузки файла в Storage (FR-WEB-05, FR-WEB-14)
+        const trimmedName = buildingName.trim();
+        if (!trimmedName) {
+            alert('Please enter a building name before saving.');
+            return;
+        }
+
+        if (!Number.isInteger(floorLevel)) {
+            alert('Floor level must be a valid integer.');
+            return;
+        }
+
+        if (
+            !Number.isFinite(gpsAnchor.latitude) ||
+            gpsAnchor.latitude < -90 ||
+            gpsAnchor.latitude > 90 ||
+            !Number.isFinite(gpsAnchor.longitude) ||
+            gpsAnchor.longitude < -180 ||
+            gpsAnchor.longitude > 180
+        ) {
+            alert(
+                'Invalid GPS coordinates. Latitude must be between -90 and 90, and longitude between -180 and 180.'
+            );
+            return;
+        }
+
+        if (
+            !Number.isFinite(gpsAnchor.geofence_radius_meters) ||
+            gpsAnchor.geofence_radius_meters <= 0
+        ) {
+            alert('Geofence radius must be greater than 0 meters.');
+            return;
+        }
+
+        const arucoNodes = nodes.filter((n) => n.type === 'aruco');
+        if (arucoNodes.length === 0) {
+            alert('Place at least one ArUco marker on the canvas before saving.');
+            return;
+        }
+
+        const arucoIds = arucoNodes.map((n) => n.data.aruco_id);
         if (new Set(arucoIds).size !== arucoIds.length) {
             alert('Cannot save map: duplicate ArUco IDs detected on this floor.');
             return;
@@ -649,7 +729,6 @@ const MapEditorInner: FC = () => {
         try {
             setIsSaving(true);
 
-            // Если выбрана новая картинка с диска — загружаем в приватный бакет (maps/<uid>/...)
             let currentStoragePath = floorplanStoragePath;
             if (floorplanFile) {
                 const uploaded = await uploadFloorplanImage(floorplanFile);
@@ -659,7 +738,6 @@ const MapEditorInner: FC = () => {
                 setFloorplanFile(null);
             }
 
-            // Берем фактические текущие координаты и размеры подложки с холста
             const bgNode = nodes.find((n) => n.id === FLOORPLAN_NODE_ID);
             let floorplanMeta: FloorplanMeta | undefined;
             if (bgNode && currentStoragePath) {
@@ -689,7 +767,6 @@ const MapEditorInner: FC = () => {
                 };
             }
 
-            // Синхронизируем дистанции в метрах прямо перед сериализацией
             const syncedEdges: AppEdge[] = edges.map((edge) => {
                 const src = nodes.find((n) => n.id === edge.source);
                 const tgt = nodes.find((n) => n.id === edge.target);
@@ -712,7 +789,7 @@ const MapEditorInner: FC = () => {
             });
 
             const baseJson = serializeGraphToJSON({
-                buildingName: buildingName || 'Unnamed Building',
+                buildingName: trimmedName,
                 floorLevel,
                 gpsAnchor,
                 pxPerMeter,
@@ -729,7 +806,7 @@ const MapEditorInner: FC = () => {
             setExportedJson(finalJson);
 
             const savedId = await saveIndoorMapToSupabase(
-                buildingName || 'Unnamed Building',
+                trimmedName,
                 floorLevel,
                 gpsAnchor.latitude,
                 gpsAnchor.longitude,
@@ -782,28 +859,37 @@ const MapEditorInner: FC = () => {
                 backgroundColor: '#f8fafc',
             }}
         >
-            {/* Верхняя панель инструментов */}
+            {/* Верхняя панель инструментов (адаптивна под >= 1280×720 для TE-03) */}
             <header
                 style={{
-                    height: 48,
+                    minHeight: 48,
                     backgroundColor: '#f1f5f9',
                     borderBottom: '1px solid #cbd5e1',
                     display: 'flex',
+                    flexWrap: 'wrap',
                     alignItems: 'center',
                     justifyContent: 'space-between',
-                    padding: '0 12px',
+                    gap: 6,
+                    padding: '6px 12px',
                     flexShrink: 0,
                 }}
             >
-                <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                    <span className="font-bold text-xs text-slate-700 mr-1">
+                <div
+                    style={{
+                        display: 'flex',
+                        flexWrap: 'wrap',
+                        alignItems: 'center',
+                        gap: 6,
+                    }}
+                >
+                    <span className="font-bold text-xs text-slate-700 mr-1 whitespace-nowrap">
                         InDoorNav
                     </span>
 
                     <button
                         type="button"
                         onClick={handleNewMap}
-                        className="flex items-center gap-1 px-2.5 py-1.5 rounded text-xs font-medium border bg-white text-slate-700 border-slate-300 hover:bg-slate-100 transition"
+                        className="flex items-center gap-1 px-2 py-1.5 rounded text-xs font-medium border bg-white text-slate-700 border-slate-300 hover:bg-slate-100 transition whitespace-nowrap"
                         title="New Map"
                     >
                         <FilePlus className="w-3.5 h-3.5" />
@@ -813,19 +899,19 @@ const MapEditorInner: FC = () => {
                     <button
                         type="button"
                         onClick={() => void handleOpenLoadModal()}
-                        className="flex items-center gap-1 px-2.5 py-1.5 rounded text-xs font-medium border bg-white text-slate-700 border-slate-300 hover:bg-slate-100 transition"
+                        className="flex items-center gap-1 px-2 py-1.5 rounded text-xs font-medium border bg-white text-slate-700 border-slate-300 hover:bg-slate-100 transition whitespace-nowrap"
                         title="Load Saved Map"
                     >
                         <FolderOpen className="w-3.5 h-3.5 text-amber-600" />
                         <span>Load</span>
                     </button>
 
-                    <div className="h-5 w-[1px] bg-slate-300 mx-1" />
+                    <div className="h-5 w-[1px] bg-slate-300 mx-0.5" />
 
                     <button
                         type="button"
                         onClick={() => setActiveTool('select')}
-                        className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded text-xs font-medium border transition ${
+                        className={`flex items-center gap-1.5 px-2 py-1.5 rounded text-xs font-medium border transition whitespace-nowrap ${
                             activeTool === 'select'
                                 ? 'bg-blue-600 text-white border-blue-700 shadow-inner'
                                 : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
@@ -838,7 +924,7 @@ const MapEditorInner: FC = () => {
                     <button
                         type="button"
                         onClick={() => setActiveTool('add_aruco')}
-                        className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded text-xs font-medium border transition ${
+                        className={`flex items-center gap-1.5 px-2 py-1.5 rounded text-xs font-medium border transition whitespace-nowrap ${
                             activeTool === 'add_aruco'
                                 ? 'bg-blue-600 text-white border-blue-700 shadow-inner'
                                 : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
@@ -852,7 +938,7 @@ const MapEditorInner: FC = () => {
                         type="button"
                         onClick={() => setActiveTool('move_floorplan')}
                         disabled={!floorplanUrl}
-                        className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded text-xs font-medium border transition ${
+                        className={`flex items-center gap-1.5 px-2 py-1.5 rounded text-xs font-medium border transition whitespace-nowrap ${
                             activeTool === 'move_floorplan'
                                 ? 'bg-emerald-600 text-white border-emerald-700 shadow-inner'
                                 : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100 disabled:opacity-40'
@@ -865,7 +951,7 @@ const MapEditorInner: FC = () => {
                     <button
                         type="button"
                         onClick={() => setActiveTool('delete')}
-                        className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded text-xs font-medium border transition ${
+                        className={`flex items-center gap-1.5 px-2 py-1.5 rounded text-xs font-medium border transition whitespace-nowrap ${
                             activeTool === 'delete'
                                 ? 'bg-red-600 text-white border-red-700 shadow-inner'
                                 : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
@@ -875,29 +961,40 @@ const MapEditorInner: FC = () => {
                         <span>Delete</span>
                     </button>
 
-                    <div className="h-5 w-[1px] bg-slate-300 mx-1" />
+                    <div className="h-5 w-[1px] bg-slate-300 mx-0.5" />
 
                     <input
                         type="text"
                         value={buildingName}
                         onChange={(e) => setBuildingName(e.target.value)}
-                        className="bg-white border border-slate-300 rounded px-2 py-1 text-xs text-slate-800 w-36"
+                        className="bg-white border border-slate-300 rounded px-2 py-1 text-xs text-slate-800 w-32"
                         placeholder="Building name"
                     />
-                    <label className="text-xs text-slate-600 flex items-center gap-1">
+                    <label className="text-xs text-slate-600 flex items-center gap-1 whitespace-nowrap">
                         Floor:
                         <input
                             type="number"
-                            value={floorLevel}
-                            onChange={(e) => setFloorLevel(Number(e.target.value))}
+                            step="1"
+                            value={Number.isFinite(floorLevel) ? floorLevel : ''}
+                            onChange={(e) => {
+                                const val = e.target.value;
+                                setFloorLevel(val === '' ? Number.NaN : Number(val));
+                            }}
                             className="w-12 bg-white border border-slate-300 rounded px-1.5 py-1 text-xs font-mono"
                         />
                     </label>
                 </div>
 
                 {/* Правая группа кнопок */}
-                <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                    <label className="cursor-pointer flex items-center gap-1.5 bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 text-xs font-medium px-2.5 py-1.5 rounded transition">
+                <div
+                    style={{
+                        display: 'flex',
+                        flexWrap: 'wrap',
+                        alignItems: 'center',
+                        gap: 6,
+                    }}
+                >
+                    <label className="cursor-pointer flex items-center gap-1.5 bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 text-xs font-medium px-2 py-1.5 rounded transition whitespace-nowrap">
                         <Upload className="w-3.5 h-3.5" />
                         <span>Floor Map</span>
                         <input
@@ -911,7 +1008,7 @@ const MapEditorInner: FC = () => {
                     <button
                         type="button"
                         onClick={() => setIsGpsModalOpen(true)}
-                        className="flex items-center gap-1.5 bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 text-xs font-medium px-2.5 py-1.5 rounded transition"
+                        className="flex items-center gap-1.5 bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 text-xs font-medium px-2 py-1.5 rounded transition whitespace-nowrap"
                     >
                         <MapPin className="w-3.5 h-3.5 text-red-600" />
                         <span>
@@ -923,7 +1020,7 @@ const MapEditorInner: FC = () => {
                         type="button"
                         disabled={isSaving}
                         onClick={() => void handleSaveMap()}
-                        className="flex items-center gap-1.5 bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-300 text-white text-xs font-medium px-3 py-1.5 rounded shadow-sm transition"
+                        className="flex items-center gap-1.5 bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-300 text-white text-xs font-medium px-3 py-1.5 rounded shadow-sm transition whitespace-nowrap"
                     >
                         <Save className="w-3.5 h-3.5" />
                         <span>
@@ -934,7 +1031,7 @@ const MapEditorInner: FC = () => {
                     <button
                         type="button"
                         onClick={() => void handleLogout()}
-                        className="flex items-center gap-1 bg-white hover:bg-red-50 text-slate-600 hover:text-red-600 border border-slate-300 text-xs font-medium px-2.5 py-1.5 rounded transition"
+                        className="flex items-center gap-1 bg-white hover:bg-red-50 text-slate-600 hover:text-red-600 border border-slate-300 text-xs font-medium px-2 py-1.5 rounded transition"
                         title="Sign Out"
                     >
                         <LogOut className="w-3.5 h-3.5" />
@@ -948,6 +1045,7 @@ const MapEditorInner: FC = () => {
                     style={{
                         flex: 1,
                         height: '100%',
+                        minWidth: 0,
                         backgroundColor: '#ffffff',
                         cursor: activeTool === 'add_aruco' ? 'crosshair' : 'default',
                     }}
@@ -956,6 +1054,8 @@ const MapEditorInner: FC = () => {
                         nodes={nodes}
                         edges={edges}
                         nodeOrigin={[0.5, 0.5]}
+                        minZoom={0.2}
+                        maxZoom={4}
                         onNodesChange={onNodesChange}
                         onEdgesChange={onEdgesChange}
                         onConnect={onConnect}

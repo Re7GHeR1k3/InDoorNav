@@ -19,6 +19,111 @@ interface SerializeGraphParams {
     edges: AppEdge[];
 }
 
+export function validateIndoorMapJSON(
+    data: unknown
+): { valid: true; json: IndoorMapJSON } | { valid: false; error: string } {
+    if (!data || typeof data !== 'object' || Array.isArray(data)) {
+        return { valid: false, error: 'Map JSON is empty or not an object.' };
+    }
+
+    const obj = data as Record<string, unknown>;
+
+    if (!obj.building_info || typeof obj.building_info !== 'object') {
+        return { valid: false, error: 'Missing or invalid "building_info" section.' };
+    }
+
+    const info = obj.building_info as Record<string, unknown>;
+    if (typeof info.name !== 'string' || typeof info.floor_level !== 'number' || !Number.isFinite(info.floor_level)) {
+        return { valid: false, error: 'Invalid building name or floor level in map JSON.' };
+    }
+
+    if (!info.gps_anchor || typeof info.gps_anchor !== 'object') {
+        return { valid: false, error: 'Missing "gps_anchor" section in map JSON.' };
+    }
+
+    const gps = info.gps_anchor as Record<string, unknown>;
+    if (
+        typeof gps.latitude !== 'number' ||
+        !Number.isFinite(gps.latitude) ||
+        gps.latitude < -90 ||
+        gps.latitude > 90 ||
+        typeof gps.longitude !== 'number' ||
+        !Number.isFinite(gps.longitude) ||
+        gps.longitude < -180 ||
+        gps.longitude > 180 ||
+        typeof gps.geofence_radius_meters !== 'number' ||
+        !Number.isFinite(gps.geofence_radius_meters) ||
+        gps.geofence_radius_meters <= 0
+    ) {
+        return { valid: false, error: 'Corrupted GPS coordinates or geofence radius.' };
+    }
+
+    if (!obj.calibration || typeof obj.calibration !== 'object') {
+        return { valid: false, error: 'Missing "calibration" section in map JSON.' };
+    }
+
+    const cal = obj.calibration as Record<string, unknown>;
+    if (
+        typeof cal.px_per_meter !== 'number' ||
+        !Number.isFinite(cal.px_per_meter) ||
+        cal.px_per_meter <= 0 ||
+        typeof cal.north_offset_deg !== 'number' ||
+        !Number.isFinite(cal.north_offset_deg)
+    ) {
+        return { valid: false, error: 'Corrupted calibration values in map JSON.' };
+    }
+
+    if (obj.floorplan !== undefined) {
+        if (!obj.floorplan || typeof obj.floorplan !== 'object') {
+            return { valid: false, error: 'Corrupted "floorplan" metadata.' };
+        }
+        const fp = obj.floorplan as Record<string, unknown>;
+        if (
+            typeof fp.storage_path !== 'string' ||
+            typeof fp.x !== 'number' ||
+            !Number.isFinite(fp.x) ||
+            typeof fp.y !== 'number' ||
+            !Number.isFinite(fp.y) ||
+            typeof fp.width !== 'number' ||
+            !Number.isFinite(fp.width) ||
+            fp.width <= 0 ||
+            typeof fp.height !== 'number' ||
+            !Number.isFinite(fp.height) ||
+            fp.height <= 0
+        ) {
+            return { valid: false, error: 'Corrupted floorplan dimensions or path.' };
+        }
+    }
+
+    if (!obj.nodes || typeof obj.nodes !== 'object' || Array.isArray(obj.nodes)) {
+        return { valid: false, error: 'Missing or invalid "nodes" dictionary.' };
+    }
+
+    const nodesDict = obj.nodes as Record<string, unknown>;
+    for (const [nodeId, rawNode] of Object.entries(nodesDict)) {
+        if (!rawNode || typeof rawNode !== 'object' || Array.isArray(rawNode)) {
+            return { valid: false, error: `Corrupted node entry "${nodeId}".` };
+        }
+        const n = rawNode as Record<string, unknown>;
+        if (
+            typeof n.aruco_id !== 'number' ||
+            !Number.isInteger(n.aruco_id) ||
+            n.aruco_id < 0 ||
+            typeof n.label !== 'string' ||
+            typeof n.x !== 'number' ||
+            !Number.isFinite(n.x) ||
+            typeof n.y !== 'number' ||
+            !Number.isFinite(n.y) ||
+            !Array.isArray(n.neighbors) ||
+            !n.neighbors.every((nb) => typeof nb === 'string')
+        ) {
+            return { valid: false, error: `Invalid fields in node "${nodeId}".` };
+        }
+    }
+
+    return { valid: true, json: data as IndoorMapJSON };
+}
+
 export function serializeGraphToJSON({
                                          buildingName,
                                          floorLevel,
@@ -91,6 +196,8 @@ export function deserializeGraphFromJSON(
             id: FLOORPLAN_NODE_ID,
             type: 'floorplan',
             position: { x: json.floorplan.x, y: json.floorplan.y },
+            width: json.floorplan.width,
+            height: json.floorplan.height,
             style: {
                 width: json.floorplan.width,
                 height: json.floorplan.height,
