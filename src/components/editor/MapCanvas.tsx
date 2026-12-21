@@ -23,21 +23,7 @@ import {
     type EdgeTypes,
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
-import {
-    Upload,
-    Save,
-    Code,
-    MapPin,
-    MousePointer,
-    QrCode,
-    Trash2,
-    Move,
-    LogOut,
-    FolderOpen,
-    FilePlus,
-    X,
-    Ruler,
-} from 'lucide-react';
+import { Code, Trash2, X, Ruler } from 'lucide-react';
 
 import type {
     AppNode,
@@ -49,6 +35,7 @@ import type {
 } from '../../types/navigation';
 import { CustomArUcoNode } from './CustomArUcoNode';
 import { CustomCorridorEdge } from './CustomCorridorEdge';
+import { EditorToolbar, type EditorTool } from './EditorToolbar.tsx';
 import { FloorplanNode } from './FloorplanNode';
 import { NodeSidebar } from './NodeSidebar';
 import { GpsPickerModal } from '../gps/GpsPickerModal';
@@ -70,8 +57,6 @@ import {
     validateIndoorMapJSON,
     FLOORPLAN_NODE_ID,
 } from '../../utils/graphSerializer';
-
-type EditorTool = 'select' | 'add_aruco' | 'move_floorplan' | 'delete';
 
 const MapEditorInner: FC = () => {
     const { screenToFlowPosition } = useReactFlow();
@@ -130,7 +115,6 @@ const MapEditorInner: FC = () => {
         []
     );
 
-    // Освобождение blob URL при смене подложки
     useEffect(() => {
         return () => {
             if (floorplanUrl.startsWith('blob:')) {
@@ -139,7 +123,6 @@ const MapEditorInner: FC = () => {
         };
     }, [floorplanUrl]);
 
-    // Синхронизация подложки плана этажа
     useEffect(() => {
         if (!floorplanUrl) return;
         const isInteractive = activeTool === 'move_floorplan';
@@ -190,7 +173,6 @@ const MapEditorInner: FC = () => {
         });
     }, [floorplanUrl, floorplanDimensions, activeTool, setNodes]);
 
-    // Синхронизация размера маркеров ArUco
     useEffect(() => {
         setNodes((nds) =>
             nds.map((node): AppNode =>
@@ -214,7 +196,6 @@ const MapEditorInner: FC = () => {
         );
     }, [markerSize, setNodes]);
 
-    // Оптимизированный пересчет длины и азимута ребер O(N + E) для NF-03 (>= 30 FPS на 100 маркерах)
     useEffect(() => {
         const nodeMap = new Map<string, AppNode>();
         for (const n of nodes) {
@@ -322,7 +303,6 @@ const MapEditorInner: FC = () => {
         }
     };
 
-    // Загрузка сохраненной карты с валидацией JSON (FR-WEB-15, I-03)
     const handleSelectSavedMap = async (record: SavedMapRecord) => {
         try {
             const validation = validateIndoorMapJSON(record.map_json);
@@ -480,7 +460,6 @@ const MapEditorInner: FC = () => {
         [activeTool, nextArucoId, markerSize, nodes, screenToFlowPosition, setNodes]
     );
 
-    // Соединение маркеров с блокировкой дубликатов и самосоединений (FR-WEB-12)
     const onConnect = useCallback(
         (connection: Connection) => {
             const { source, target } = connection;
@@ -680,7 +659,6 @@ const MapEditorInner: FC = () => {
     };
 
     const handleSaveMap = async () => {
-        // Предварительная валидация метаданных, GPS и графа ДО загрузки файла в Storage (FR-WEB-05, FR-WEB-14)
         const trimmedName = buildingName.trim();
         if (!trimmedName) {
             alert('Please enter a building name before saving.');
@@ -859,187 +837,25 @@ const MapEditorInner: FC = () => {
                 backgroundColor: '#f8fafc',
             }}
         >
-            {/* Верхняя панель инструментов (адаптивна под >= 1280×720 для TE-03) */}
-            <header
-                style={{
-                    minHeight: 48,
-                    backgroundColor: '#f1f5f9',
-                    borderBottom: '1px solid #cbd5e1',
-                    display: 'flex',
-                    flexWrap: 'wrap',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    gap: 6,
-                    padding: '6px 12px',
-                    flexShrink: 0,
-                }}
-            >
-                <div
-                    style={{
-                        display: 'flex',
-                        flexWrap: 'wrap',
-                        alignItems: 'center',
-                        gap: 6,
-                    }}
-                >
-                    <span className="font-bold text-xs text-slate-700 mr-1 whitespace-nowrap">
-                        InDoorNav
-                    </span>
+            <EditorToolbar
+                activeTool={activeTool}
+                onSelectTool={setActiveTool}
+                buildingName={buildingName}
+                onBuildingNameChange={setBuildingName}
+                floorLevel={floorLevel}
+                onFloorLevelChange={setFloorLevel}
+                hasFloorplan={Boolean(floorplanUrl)}
+                gpsAnchor={gpsAnchor}
+                isSaving={isSaving}
+                isUpdatingExistingMap={Boolean(currentMapId)}
+                onNewMap={handleNewMap}
+                onOpenLoadModal={() => void handleOpenLoadModal()}
+                onFloorplanUpload={handleFloorplanUpload}
+                onOpenGpsModal={() => setIsGpsModalOpen(true)}
+                onSaveMap={() => void handleSaveMap()}
+                onLogout={() => void handleLogout()}
+            />
 
-                    <button
-                        type="button"
-                        onClick={handleNewMap}
-                        className="flex items-center gap-1 px-2 py-1.5 rounded text-xs font-medium border bg-white text-slate-700 border-slate-300 hover:bg-slate-100 transition whitespace-nowrap"
-                        title="New Map"
-                    >
-                        <FilePlus className="w-3.5 h-3.5" />
-                        <span>New</span>
-                    </button>
-
-                    <button
-                        type="button"
-                        onClick={() => void handleOpenLoadModal()}
-                        className="flex items-center gap-1 px-2 py-1.5 rounded text-xs font-medium border bg-white text-slate-700 border-slate-300 hover:bg-slate-100 transition whitespace-nowrap"
-                        title="Load Saved Map"
-                    >
-                        <FolderOpen className="w-3.5 h-3.5 text-amber-600" />
-                        <span>Load</span>
-                    </button>
-
-                    <div className="h-5 w-[1px] bg-slate-300 mx-0.5" />
-
-                    <button
-                        type="button"
-                        onClick={() => setActiveTool('select')}
-                        className={`flex items-center gap-1.5 px-2 py-1.5 rounded text-xs font-medium border transition whitespace-nowrap ${
-                            activeTool === 'select'
-                                ? 'bg-blue-600 text-white border-blue-700 shadow-inner'
-                                : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
-                        }`}
-                    >
-                        <MousePointer className="w-3.5 h-3.5" />
-                        <span>Cursor</span>
-                    </button>
-
-                    <button
-                        type="button"
-                        onClick={() => setActiveTool('add_aruco')}
-                        className={`flex items-center gap-1.5 px-2 py-1.5 rounded text-xs font-medium border transition whitespace-nowrap ${
-                            activeTool === 'add_aruco'
-                                ? 'bg-blue-600 text-white border-blue-700 shadow-inner'
-                                : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
-                        }`}
-                    >
-                        <QrCode className="w-3.5 h-3.5" />
-                        <span>+ ArUco</span>
-                    </button>
-
-                    <button
-                        type="button"
-                        onClick={() => setActiveTool('move_floorplan')}
-                        disabled={!floorplanUrl}
-                        className={`flex items-center gap-1.5 px-2 py-1.5 rounded text-xs font-medium border transition whitespace-nowrap ${
-                            activeTool === 'move_floorplan'
-                                ? 'bg-emerald-600 text-white border-emerald-700 shadow-inner'
-                                : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100 disabled:opacity-40'
-                        }`}
-                    >
-                        <Move className="w-3.5 h-3.5" />
-                        <span>Move Photo</span>
-                    </button>
-
-                    <button
-                        type="button"
-                        onClick={() => setActiveTool('delete')}
-                        className={`flex items-center gap-1.5 px-2 py-1.5 rounded text-xs font-medium border transition whitespace-nowrap ${
-                            activeTool === 'delete'
-                                ? 'bg-red-600 text-white border-red-700 shadow-inner'
-                                : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
-                        }`}
-                    >
-                        <Trash2 className="w-3.5 h-3.5" />
-                        <span>Delete</span>
-                    </button>
-
-                    <div className="h-5 w-[1px] bg-slate-300 mx-0.5" />
-
-                    <input
-                        type="text"
-                        value={buildingName}
-                        onChange={(e) => setBuildingName(e.target.value)}
-                        className="bg-white border border-slate-300 rounded px-2 py-1 text-xs text-slate-800 w-32"
-                        placeholder="Building name"
-                    />
-                    <label className="text-xs text-slate-600 flex items-center gap-1 whitespace-nowrap">
-                        Floor:
-                        <input
-                            type="number"
-                            step="1"
-                            value={Number.isFinite(floorLevel) ? floorLevel : ''}
-                            onChange={(e) => {
-                                const val = e.target.value;
-                                setFloorLevel(val === '' ? Number.NaN : Number(val));
-                            }}
-                            className="w-12 bg-white border border-slate-300 rounded px-1.5 py-1 text-xs font-mono"
-                        />
-                    </label>
-                </div>
-
-                {/* Правая группа кнопок */}
-                <div
-                    style={{
-                        display: 'flex',
-                        flexWrap: 'wrap',
-                        alignItems: 'center',
-                        gap: 6,
-                    }}
-                >
-                    <label className="cursor-pointer flex items-center gap-1.5 bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 text-xs font-medium px-2 py-1.5 rounded transition whitespace-nowrap">
-                        <Upload className="w-3.5 h-3.5" />
-                        <span>Floor Map</span>
-                        <input
-                            type="file"
-                            accept="image/png, image/jpeg, image/webp"
-                            onChange={handleFloorplanUpload}
-                            className="hidden"
-                        />
-                    </label>
-
-                    <button
-                        type="button"
-                        onClick={() => setIsGpsModalOpen(true)}
-                        className="flex items-center gap-1.5 bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 text-xs font-medium px-2 py-1.5 rounded transition whitespace-nowrap"
-                    >
-                        <MapPin className="w-3.5 h-3.5 text-red-600" />
-                        <span>
-                            GPS ({gpsAnchor.latitude.toFixed(3)}, {gpsAnchor.longitude.toFixed(3)})
-                        </span>
-                    </button>
-
-                    <button
-                        type="button"
-                        disabled={isSaving}
-                        onClick={() => void handleSaveMap()}
-                        className="flex items-center gap-1.5 bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-300 text-white text-xs font-medium px-3 py-1.5 rounded shadow-sm transition whitespace-nowrap"
-                    >
-                        <Save className="w-3.5 h-3.5" />
-                        <span>
-                            {isSaving ? 'Saving...' : currentMapId ? 'Update Map' : 'Save Map'}
-                        </span>
-                    </button>
-
-                    <button
-                        type="button"
-                        onClick={() => void handleLogout()}
-                        className="flex items-center gap-1 bg-white hover:bg-red-50 text-slate-600 hover:text-red-600 border border-slate-300 text-xs font-medium px-2 py-1.5 rounded transition"
-                        title="Sign Out"
-                    >
-                        <LogOut className="w-3.5 h-3.5" />
-                    </button>
-                </div>
-            </header>
-
-            {/* Основная рабочая область */}
             <div style={{ display: 'flex', flex: 1, minHeight: 0, width: '100%' }}>
                 <div
                     style={{
@@ -1122,7 +938,6 @@ const MapEditorInner: FC = () => {
                     }}
                     className="space-y-3"
                 >
-                    {/* Контекстный блок калибровки масштаба — появляется при клике на ребро */}
                     {selectedEdgeInfo && (
                         <div className="bg-white border border-slate-200 rounded-xl p-3 space-y-2.5 shadow-sm">
                             <div className="flex items-center justify-between">
@@ -1221,7 +1036,6 @@ const MapEditorInner: FC = () => {
                 </aside>
             </div>
 
-            {/* Модалка загрузки сохраненной карты */}
             {isLoadModalOpen && (
                 <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
                     <div className="bg-white rounded-xl shadow-xl border border-slate-200 w-full max-w-md overflow-hidden">
